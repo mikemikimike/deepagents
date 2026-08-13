@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import json
 import logging
 import os
@@ -99,6 +100,21 @@ glob_pat = base64.b64decode('{glob_b64}').decode('utf-8')
 pattern = base64.b64decode('{pattern_b64}').decode('utf-8')
 max_count = {max_count}
 match_count = 0
+encoded_remainder = b''
+
+
+def write_record(record):
+    global encoded_remainder
+    raw = encoded_remainder + record.encode('utf-8')
+    complete_length = len(raw) - len(raw) % 3
+    if complete_length:
+        sys.stdout.write(base64.b64encode(raw[:complete_length]).decode('ascii'))
+    encoded_remainder = raw[complete_length:]
+
+
+def flush_records():
+    if encoded_remainder:
+        sys.stdout.write(base64.b64encode(encoded_remainder).decode('ascii'))
 
 # When the search path is a directory, chdir to it so glob patterns
 # resolve relative to it. When it is a single file, search it directly
@@ -140,16 +156,18 @@ for open_path, display_path in targets:
                     # the line's own trailing newline and add an explicit
                     # one so records never concatenate when a file's last
                     # line lacks a final newline.
-                    sys.stdout.write(display_path + chr(0) + str(i) + ':' + line.rstrip(chr(10)) + chr(10))
+                    write_record(display_path + chr(0) + str(i) + ':' + line.rstrip(chr(10)) + chr(10))
                     match_count += 1
                     # Emit one record past the cap (match_count > max_count, not
                     # >=) so the parser can tell "exactly at the cap" (complete)
                     # from "capped early" (truncated). Mirrors the head -n
                     # max_count+1 route in _build_grep_cmd.
                     if max_count is not None and match_count > max_count:
+                        flush_records()
                         sys.exit(0)
     except OSError:
         pass
+flush_records()
 " 2>/dev/null"""
 """Search file contents for a literal string, filtered by a path-relative glob.
 
@@ -158,9 +176,10 @@ GNU `grep --include` only matches basenames and would silently return zero
 results for such patterns. All three parameters are base64-encoded to avoid
 shell escaping issues.
 
-Emits the same `path\0line_num:text` record structure that `grep -HnFZ`
+Emits a base64-encoded version of the `path\0line_num:text` record structure
+that `grep -HnFZ`
 produces — each match path is prefixed with the search root to mirror
-grep's output — so `_parse_grep_output` consumes it unchanged. Unlike the
+grep's output — so `_parse_grep_output` decodes it before parsing. Unlike the
 `grep -r` route, results are sorted, hidden files and directories are
 skipped (Python `glob` semantics), and file contents are decoded as UTF-8
 with `errors='ignore'` rather than matched byte-for-byte.
@@ -703,20 +722,25 @@ def _build_grep_cmd(pattern: str, path: str | None, glob: str | None, max_count:
     # sandbox-tested change. The in-process `_GREP_PATH_GLOB_TEMPLATE` route does
     # surface its errors (see its docstring); only this GNU-grep route swallows.
     base = f"grep {grep_opts} {glob_pattern} -e {pattern_escaped} {search_path} 2>/dev/null"
-    if max_count is not None:
-        # Read one record beyond the cap so the parser can distinguish "exactly
-        # at the cap" (complete) from "capped early" (truncated). `head` closing
-        # the pipe delivers SIGPIPE to grep, stopping it early rather than
-        # letting it keep scanning a huge tree after the cap is met.
-        return f"{base} | head -n {int(max_count) + 1} || true"
-    return f"{base} || true"
+    # Read one record beyond the cap so the parser can distinguish "exactly at
+    # the cap" (complete) from "capped early" (truncated). `head` closing the
+    # pipe delivers SIGPIPE to grep, stopping it early rather than letting it
+    # keep scanning a huge tree after the cap is met.
+    grep_command = f"{base} | head -n {int(max_count) + 1} || true" if max_count is not None else f"{base} || true"
+    # ExecuteResponse.output is text, so encode grep's NUL-delimited records
+    # before they cross a backend transport that cannot preserve NUL bytes.
+    return f"{{ {grep_command}; }} | base64 | tr -d '\\n'"
 
 
 def _parse_grep_output(result: ExecuteResponse, path: str | None, max_count: int | None = None) -> GrepResult:
-    output = result.output.rstrip("\n")
     if result.exit_code is not None and result.exit_code != 0:
-        detail = output.strip() if output else f"exit code {result.exit_code}"
+        detail = result.output.strip() if result.output else f"exit code {result.exit_code}"
         return GrepResult(error=f"Path '{path or '.'}': {detail}")
+    try:
+        output = base64.b64decode(result.output.strip(), validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError) as exc:
+        return GrepResult(error=f"Path '{path or '.'}': invalid base64 grep output: {exc}")
+    output = output.rstrip("\n")
     if not output:
         return GrepResult(matches=[])
     matches: list[GrepMatch] = []

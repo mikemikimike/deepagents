@@ -40,6 +40,11 @@ from deepagents.backends.sandbox import (
 )
 
 
+def _encode_grep_output(output: str) -> str:
+    """Simulate a text-only execute() transport for grep's NUL-delimited records."""
+    return base64.b64encode(output.encode("utf-8")).decode("ascii")
+
+
 class MockSandbox(BaseSandbox):
     """Minimal concrete implementation of BaseSandbox for testing."""
 
@@ -72,6 +77,8 @@ class MockSandbox(BaseSandbox):
             exit_code = self._next_exit_code
             self._next_output = "1"
             self._next_exit_code = 0
+        if exit_code == 0 and ("grep -rHnFZ" in command or ("match_count = 0" in command and "chr(0)" in command)):
+            output = _encode_grep_output(output)
         return ExecuteResponse(output=output, exit_code=exit_code, truncated=False)
 
     def _simulate_edit_tmpfile(self, command: str) -> ExecuteResponse:
@@ -495,6 +502,23 @@ def test_grep_parses_matches_with_colons_in_filename_and_text() -> None:
     ]
 
 
+def test_grep_decodes_text_only_transport_with_nul_delimiters() -> None:
+    """grep() preserves colon-safe records after a text-only transport round trip."""
+    sandbox = MockSandbox()
+    sandbox._next_output = "/test/foo:bar.txt\00012:price: $5"
+
+    result = sandbox.grep("price", "/test")
+
+    assert result.error is None
+    assert result.matches == [
+        {
+            "path": "/test/foo:bar.txt",
+            "line": 12,
+            "text": "price: $5",
+        }
+    ]
+
+
 def test_grep_preserves_matches_when_later_output_is_malformed() -> None:
     """grep() keeps parsed matches when one output line is malformed."""
     sandbox = MockSandbox()
@@ -610,7 +634,7 @@ def test_build_grep_cmd_no_head_guard_without_max_count() -> None:
 def test_parse_grep_output_caps_and_flags_truncation() -> None:
     """`_parse_grep_output` caps matches to `max_count` and flags truncation when exceeded."""
     lines = [f"/test/f{i}.py\x001:needle" for i in range(5)]
-    resp = ExecuteResponse(output="\n".join(lines), exit_code=0)
+    resp = ExecuteResponse(output=_encode_grep_output("\n".join(lines)), exit_code=0)
     result = _parse_grep_output(resp, "/test", 3)
     assert result.truncated is True
     assert result.matches is not None
@@ -620,7 +644,7 @@ def test_parse_grep_output_caps_and_flags_truncation() -> None:
 def test_parse_grep_output_below_cap_not_truncated() -> None:
     """When matches are at or below the cap, the result is not flagged truncated."""
     lines = [f"/test/f{i}.py\x001:needle" for i in range(3)]
-    resp = ExecuteResponse(output="\n".join(lines), exit_code=0)
+    resp = ExecuteResponse(output=_encode_grep_output("\n".join(lines)), exit_code=0)
     result = _parse_grep_output(resp, "/test", 3)
     assert result.truncated is False
     assert result.matches is not None
@@ -1163,7 +1187,7 @@ def test_sandbox_grep_literal_search() -> None:
             # -F can appear as standalone "-F" or combined like "-rHnF"
             assert "-F" in command or "F" in command.split("grep", 1)[1].split(maxsplit=1)[0], "grep should use -F flag for literal search"
             return ExecuteResponse(
-                output="/test/code.py\0001:def __init__(self):\n/test/types.py\0001:str | int",
+                output=_encode_grep_output("/test/code.py\0001:def __init__(self):\n/test/types.py\0001:str | int"),
                 exit_code=0,
                 truncated=False,
             )
@@ -1777,7 +1801,8 @@ def _run_grep_glob_script(
 def _parse_script_records(stdout: str) -> list[tuple[str, int, str]]:
     r"""Parse the template's `path\0line_num:text\n` records for assertions."""
     records: list[tuple[str, int, str]] = []
-    for line in stdout.split("\n"):
+    decoded = base64.b64decode(stdout, validate=True).decode("utf-8") if stdout else ""
+    for line in decoded.split("\n"):
         if not line:
             continue
         file_path, rest = line.split("\0", 1)
@@ -1803,8 +1828,8 @@ def test_grep_glob_script_matches_recursively_and_prefixes_path(tmp_path: Path) 
         str(tmp_path / "src" / "a.py"),
         str(tmp_path / "src" / "pkg" / "b.py"),
     ]
-    assert "c.txt" not in proc.stdout
-    assert "other.py" not in proc.stdout
+    assert all("c.txt" not in r[0] for r in records)
+    assert all("other.py" not in r[0] for r in records)
 
 
 def test_grep_glob_script_stops_after_cap_probe(tmp_path: Path) -> None:
@@ -2028,6 +2053,8 @@ class NativeAsyncSandbox(BaseSandbox):
         self._aexecute_calls.append(command)
         output = self._next_output
         exit_code = self._next_exit_code
+        if exit_code == 0 and ("grep -rHnFZ" in command or ("match_count = 0" in command and "chr(0)" in command)):
+            output = _encode_grep_output(output)
         return ExecuteResponse(output=output, exit_code=exit_code, truncated=False)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
@@ -2193,7 +2220,7 @@ def test_check_preflight_result_success_returns_none() -> None:
 def test_parse_grep_output_non_integer_line_number_is_skipped() -> None:
     # Format: path\0not_a_number:text — int() raises ValueError, line is treated as parse error.
     output = "file.py\0not_a_number:some text"
-    resp = ExecuteResponse(output=output, exit_code=0, truncated=False)
+    resp = ExecuteResponse(output=_encode_grep_output(output), exit_code=0, truncated=False)
     result = _parse_grep_output(resp, ".")
     # The only line has a bad line number; no valid matches → error is set.
     assert result.matches is None or result.matches == []
